@@ -1,0 +1,293 @@
+# config.py
+class Config:
+    # MT5
+    SYMBOL = "XAUUSD"
+    TIMEFRAME = 5  # in Minuten; MT5 nutzt TIMEFRAME_M5
+    LOT_SIZE = 0.1  # Standard-Lotgröße (kann berechnet werden)
+    RISK_PER_TRADE = 0.05  # 5% Risiko pro Trade
+
+    # Indikatoren
+    EMA_FAST = 20
+    EMA_SLOW = 50
+    RSI_LEN = 14
+
+    # Entry-Regeln
+    LONG_CONDITION = lambda row: (row['close'] > row['ema_fast']) and (row['rsi'] < 60)
+    SHORT_CONDITION = lambda row: (row['close'] < row['ema_fast']) and (row['rsi'] > 40)
+
+    # Exit-Regeln
+    TP_PIPS = 20
+    SL_PIPS = 10
+    USE_ATR = True
+    ATR_LEN = 14
+    ATR_MULT_TP = 2.0
+    ATR_MULT_SL = 1.5
+
+    # Backtest/Live
+    BACKTEST_HISTORY_BARS = 300  # Bars für Backtest
+    MAX_LOG_LINES = 10000
+
+    # MT5-Pfad/API
+    MT5_PATH = ""  # optional, falls MT5 nicht im PATH
+    MT5_LOGIN = os.getenv("MT5_LOGIN")
+    MT5_PASSWORD = os.getenv("MT5_PASSWORD")
+    MT5_SERVER = os.getenv("MT5_SERVER")
+
+    # Speicher-/Run-Verzeichnis
+    DATA_DIR = "./data"
+    LOG_DIR = "./logs"
+
+config = Config()
+    # market_data.py
+import MetaTrader5 as mt5
+import pandas as pd
+from datetime import datetime, timedelta
+from .config import config
+
+def connect():
+    if not mt5.initialize():
+        raise RuntimeError("MT5 initialization failed")
+    return True
+
+def disconnect():
+    mt5.shutdown()
+
+def fetch_history(symbol, timeframe, bars):
+    # timeframe: mt5.TIMEFRAME_M5 etc.
+    rates = mt5.copy_rates_from_pos(symbol, timeframe, 0, bars)
+    if rates is None or len(rates) == 0:
+        return None
+    df = pd.DataFrame(rates)
+    df['time'] = pd.to_datetime(df['time'], unit='s')
+    df = df[['time','open','high','low','close','tick_volume']]
+    df = df.rename(columns={
+        'open':'open','high':'high','low':'low','close':'close','tick_volume':'volume'
+    })
+    return df
+# indicators.py
+import pandas as pd
+from ta.trend import EMAIndicator
+from ta.momentum import RSIIndicator
+from ta.volatility import AverageTrueRange
+
+def add_indicators(df, ema_fast=20, ema_slow=50, rsi_len=14, atr_len=14):
+    if df is None or df.empty:
+        return df
+    df = df.copy()
+    df['ema_fast'] = EMAIndicator(df['close'], window=ema_fast).ema_indicator()
+    df['ema_slow'] = EMAIndicator(df['close'], window=ema_slow).ema_indicator()
+    df['rsi'] = RSIIndicator(df['close'], window=rsi_len).rsi()
+    atr = AverageTrueRange(high=df['high'], low=df['low'], close=df['close'], window=atr_len).average_true_range()
+    df['atr'] = atr
+    return df
+# risk.py
+import math
+
+def calc_position_size(account_equity, risk_per_trade, stop_loss_pips, pip_value=1.0):
+
+    risk_amount = account_equity * risk_per_trade
+    if stop_loss_pips <= 0:
+        return 0
+    size = risk_amount / (stop_loss_pips * pip_value)
+    # Rundung auf passende Lot-Größe (hier eine einfache Näherung)
+    return max(0.01, round(size, 2))
+# strategy.py
+def generate_signal(row, config):
+    if row is None:
+        return None
+    if config.LONG_CONDITION(row):
+        return "BUY"
+    if config.SHORT_CONDITION(row):
+        return "SELL"
+    return None
+
+def exit_targets(row, config, price=None):
+    # TP/SL berechnen (fest + ATR-Option)
+    if price is None:
+        price = row['close']
+    tp = price + config.TP_PIPS * 0.01  # 0.01 als Beispiel-Pip-Basis
+    sl = price - config.SL_PIPS * 0.01
+    if config.USE_ATR and 'atr' in row and not pd.isna(row['atr']):
+        # Beispiel: ATR-basiert als Modifikator
+        atr = row['atr']
+        tp = price + max(config.TP_PIPS * 0.01, atr * config.ATR_MULT_TP)
+        sl = price - max(config.SL_PIPS * 0.01, atr * config.ATR_MULT_SL)
+    return tp, sl
+# backtest.py
+import pandas as pd
+import numpy as np
+
+def simple_backtest(df, config, starting_capital=10000.0):
+    # Minimaler Backtest-Loop (Beispiel)
+    capital = starting_capital
+    equity_curve = [capital]
+    positions = []
+    for idx, row in df.iterrows():
+        # Signal generieren (hier aus dem DataFrame)
+        signal = None
+        if row.get('close') > row.get('ema_fast', 0) and row.get('rsi', 50) < 60:
+            signal = "BUY"
+        elif row.get('close') < row.get('ema_fast', 0) and row.get('rsi', 50) > 40:
+            signal = "SELL"
+
+        if signal and len(positions) == 0:
+            # einfache Umsetzung: sofortiger Entry
+            stop_pips = config.SL_PIPS
+            size = calc_size_from_capital(capital, config.RISK_PER_TRADE, stop_pips, row['close'])
+            positions.append({
+                'side': signal,
+                'entry_price': row['close'],
+                'size': size,
+                'tp': row['close'] + config.TP_PIPS * 0.01,
+                'sl': row['close'] - stop_pips * 0.01,
+            })
+        # Exit-Bedingungen simulieren
+        if positions:
+            pos = positions[0]
+            if (pos['side'] == "BUY" and row['close'] >= pos['tp']) or (pos['side'] == "SELL" and row['close'] <= pos['tp']):
+                capital += pos['size'] * (config.TP_PIPS * 0.01)  # einfaches Gewinnmodell
+                positions.clear()
+            elif (pos['side'] == "BUY" and row['close'] <= pos['sl']) or (pos['side'] == "SELL" and row['close'] >= pos['sl']):
+                capital -= pos['size'] * (config.SL_PIPS * 0.01)
+                positions.clear()
+        equity_curve.append(capital)
+    total_profit = capital - starting_capital
+    return {
+        "profit": total_profit,
+        "equity_curve": equity_curve,
+        "trades": len([p for p in positions if p]),  # placeholder
+    }
+
+def calc_size_from_capital(capital, risk_per_trade, stop_pips, price):
+    # Dummy: risk pro trade in currency
+    risk_amount = capital * risk_per_trade
+    if stop_pips <= 0:
+        return 0
+    pip_value = 1.0  # muss an Broker angepasst werden
+    return max(0.01, round(risk_amount / (stop_pips * pip_value), 2))
+# backtest.py
+import pandas as pd
+import numpy as np
+
+def simple_backtest(df, config, starting_capital=10000.0):
+    # Minimaler Backtest-Loop (Beispiel)
+    capital = starting_capital
+    equity_curve = [capital]
+    positions = []
+    for idx, row in df.iterrows():
+        # Signal generieren (hier aus dem DataFrame)
+        signal = None
+        if row.get('close') > row.get('ema_fast', 0) and row.get('rsi', 50) < 60:
+            signal = "BUY"
+        elif row.get('close') < row.get('ema_fast', 0) and row.get('rsi', 50) > 40:
+            signal = "SELL"
+
+        if signal and len(positions) == 0:
+            # einfache Umsetzung: sofortiger Entry
+            stop_pips = config.SL_PIPS
+            size = calc_size_from_capital(capital, config.RISK_PER_TRADE, stop_pips, row['close'])
+            positions.append({
+                'side': signal,
+                'entry_price': row['close'],
+                'size': size,
+                'tp': row['close'] + config.TP_PIPS * 0.01,
+                'sl': row['close'] - stop_pips * 0.01,
+            })
+        # Exit-Bedingungen simulieren
+        if positions:
+            pos = positions[0]
+            if (pos['side'] == "BUY" and row['close'] >= pos['tp']) or (pos['side'] == "SELL" and row['close'] <= pos['tp']):
+                capital += pos['size'] * (config.TP_PIPS * 0.01)  # einfaches Gewinnmodell
+                positions.clear()
+            elif (pos['side'] == "BUY" and row['close'] <= pos['sl']) or (pos['side'] == "SELL" and row['close'] >= pos['sl']):
+                capital -= pos['size'] * (config.SL_PIPS * 0.01)
+                positions.clear()
+        equity_curve.append(capital)
+    total_profit = capital - starting_capital
+    return {
+        "profit": total_profit,
+        "equity_curve": equity_curve,
+        "trades": len([p for p in positions if p]),  # placeholder
+    }
+
+def calc_size_from_capital(capital, risk_per_trade, stop_pips, price):
+    # Dummy: risk pro trade in currency
+    risk_amount = capital * risk_per_trade
+    if stop_pips <= 0:
+        return 0
+    pip_value = 1.0  # muss an Broker angepasst werden
+    return max(0.01, round(risk_amount / (stop_pips * pip_value), 2))
+# live.py
+import MetaTrader5 as mt5
+from .config import config
+from .logger import get_logger
+
+logger = get_logger(__name__)
+
+def connect():
+    if not mt5.initialize():
+        logger.error("MT5 initialization failed")
+        raise RuntimeError("MT5 init failed")
+    return True
+
+def place_order(symbol, side, volume, price=None, sl=None, tp=None):
+    # Platzhalter: Hier echte MT5 Order-Platzierung implementieren
+    logger.info(f"Place {side} order: {volume} lots at {price}, SL={sl}, TP={tp}")
+    # Hier: mt5.order_send(...) mit passenden Parametern
+
+def close_all_positions():
+    # Platzhalter: Alle offenen Positionen schließen
+    pass
+# logger.py
+import logging
+import os
+from datetime import datetime
+
+def get_logger(name="mt5_bot"):
+    logger = logging.getLogger(name)
+    logger.setLevel(logging.INFO)
+    if not logger.handlers:
+        handler = logging.FileHandler(os.path.join("logs", f"{name}_{datetime.now().strftime('%Y%m%d')}.log"))
+        formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)
+        # Console-Output optional
+        ch = logging.StreamHandler()
+        ch.setFormatter(formatter)
+        logger.addHandler(ch)
+    return logger
+# run_bot.py
+from .market_data import connect, fetch_history
+from .indicators import add_indicators
+from .live import place_order
+from .config import config
+from .logger import get_logger
+import time
+import pandas as pd
+
+logger = get_logger("mt5_bot")
+
+def main():
+    try:
+        connect()
+        bars = 500  # Anzahl Bars zum ersten Run
+        df = fetch_history(config.SYMBOL, __import__('MetaTrader5').TIMEFRAME_M5, bars)
+        df = add_indicators(df, ema_fast=config.EMA_FAST, ema_slow=config.EMA_SLOW, rsi_len=config.RSI_LEN, atr_len=config.ATR_LEN)
+        # Hier: implementiere Entry-Logik aus strategy.py und risk.py
+        logger.info("Bot gestartet. Daten geladen.")
+        # Beispiel: a einfache Schleife mit Sleep
+        while True:
+            # 1) neue Bars abrufen
+            # 2) Indikatoren aktualisieren
+            # 3) Signale generieren und ggf. Order senden
+            time.sleep(60)
+    except Exception as e:
+        logger.exception("Unhandled error: %s", e)
+    finally:
+        from .market_data import disconnect
+        disconnect()
+
+if __name__ == "__main__":
+    main()
+
+
